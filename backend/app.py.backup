@@ -1,0 +1,362 @@
+
+import base64
+import io
+import sys
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from PIL import Image, ImageDraw
+from torchvision import transforms
+from ultralytics import YOLO
+
+
+# --------------------------------------------------
+# PROJECT CONFIGURATION
+# --------------------------------------------------
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = ROOT / "scripts"
+
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from cnn_model import SeverityCNN
+
+
+
+app = FastAPI(
+    title="Road Defect Detection API",
+    version="1.1.0"
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173"
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"]
+)
+
+DEVICE = torch.device(
+    "cuda" if torch.cuda.is_available() else "cpu"
+)
+
+YOLO_PATH = (
+    ROOT / "runs" / "detect" / "rdd2022_continue"
+    / "weights" / "best.pt"
+)
+CNN_PATH = ROOT / "models" / "severity_cnn.pt"
+
+# Experimental threshold for demonstration.
+# Calibrate on validation data before final reporting.
+HIGH_SEVERITY_THRESHOLD = 0.30
+
+YOLO_CONFIDENCE = 0.25
+MAX_UPLOAD_BYTES = 15 * 1024 * 1024
+
+IMAGE_TRANSFORM = transforms.Compose([
+    transforms.Resize((224, 224)),
+    transforms.ToTensor(),
+    transforms.Normalize(
+        [0.485, 0.456, 0.406],
+        [0.229, 0.224, 0.225]
+    )
+])
+
+yolo_model = None
+cnn_model = None
+cnn_classes = []
+
+
+# --------------------------------------------------
+# LOAD MODELS
+# --------------------------------------------------
+
+def load_models():
+    global yolo_model, cnn_model, cnn_classes
+
+    if not YOLO_PATH.is_file():
+        raise FileNotFoundError(
+            f"YOLO weights not found: {YOLO_PATH}"
+        )
+
+    if not CNN_PATH.is_file():
+        raise FileNotFoundError(
+            f"CNN weights not found: {CNN_PATH}"
+        )
+
+    if yolo_model is None:
+        yolo_model = YOLO(str(YOLO_PATH))
+
+    if cnn_model is None:
+        checkpoint = torch.load(
+            CNN_PATH,
+            map_location=DEVICE,
+            weights_only=False
+        )
+
+        cnn_classes = checkpoint.get("classes", [])
+
+        if set(cnn_classes) != {"high", "low"}:
+            raise ValueError(
+                "CNN checkpoint must contain exactly "
+                f"'high' and 'low'. Found: {cnn_classes}"
+            )
+
+        cnn_model = SeverityCNN(
+            num_classes=len(cnn_classes)
+        ).to(DEVICE)
+
+        cnn_model.load_state_dict(
+            checkpoint["state_dict"]
+        )
+        cnn_model.eval()
+
+
+# --------------------------------------------------
+# HEALTH CHECK
+# --------------------------------------------------
+
+@app.get("/api/health")
+def health():
+    return {
+        "status": "ok",
+        "device": str(DEVICE),
+        "cuda_available": torch.cuda.is_available(),
+        "yolo_model_exists": YOLO_PATH.is_file(),
+        "cnn_model_exists": CNN_PATH.is_file(),
+        "yolo_model_loaded": yolo_model is not None,
+        "cnn_model_loaded": cnn_model is not None,
+        "cnn_classes": cnn_classes,
+        "high_severity_threshold": HIGH_SEVERITY_THRESHOLD
+    }
+
+
+# --------------------------------------------------
+# IMAGE PREDICTION
+# --------------------------------------------------
+
+@app.post("/api/predict")
+async def predict(
+    file: UploadFile = File(...)
+) -> dict[str, Any]:
+
+    if not file.filename:
+        raise HTTPException(
+            status_code=400,
+            detail="Please select an image."
+        )
+
+    if file.content_type and not file.content_type.startswith("image/"):
+        raise HTTPException(
+            status_code=400,
+            detail="Please upload an image file."
+        )
+
+    raw = await file.read(MAX_UPLOAD_BYTES + 1)
+
+    if not raw:
+        raise HTTPException(
+            status_code=400,
+            detail="The uploaded file is empty."
+        )
+
+    if len(raw) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Image size must not exceed 15 MB."
+        )
+
+    try:
+        image = Image.open(io.BytesIO(raw)).convert("RGB")
+    except Exception:
+        raise HTTPException(
+            status_code=400,
+            detail="The uploaded file could not be read as an image."
+        )
+
+    try:
+        load_models()
+
+        original_image = image.copy()
+
+        # Run YOLO defect detection
+        prediction = yolo_model.predict(
+            source=np.asarray(original_image),
+            conf=YOLO_CONFIDENCE,
+            verbose=False
+        )[0]
+
+        draw = ImageDraw.Draw(image)
+        detections = []
+
+        high_index = cnn_classes.index("high")
+        low_index = cnn_classes.index("low")
+
+        with torch.no_grad():
+            for box in prediction.boxes:
+                x1, y1, x2, y2 = [
+                    int(value)
+                    for value in box.xyxy[0].tolist()
+                ]
+
+                # Keep coordinates inside the image
+                x1 = max(0, min(x1, image.width))
+                x2 = max(0, min(x2, image.width))
+                y1 = max(0, min(y1, image.height))
+                y2 = max(0, min(y2, image.height))
+
+                if x2 - x1 < 4 or y2 - y1 < 4:
+                    continue
+
+                # Crop the detected defect for CNN classification
+                crop = original_image.crop(
+                    (x1, y1, x2, y2)
+                )
+
+                input_tensor = IMAGE_TRANSFORM(
+                    crop
+                ).unsqueeze(0).to(DEVICE)
+
+                logits = cnn_model(input_tensor)
+                probabilities = torch.softmax(
+                    logits, dim=1
+                )[0]
+
+                high_probability = float(
+                    probabilities[high_index].item()
+                )
+
+                low_probability = float(
+                    probabilities[low_index].item()
+                )
+
+                # Configurable experimental decision threshold
+                if high_probability >= HIGH_SEVERITY_THRESHOLD:
+                    severity = "high"
+                    severity_confidence = high_probability
+                else:
+                    severity = "low"
+                    severity_confidence = low_probability
+
+                class_id = int(box.cls[0].item())
+                defect_name = prediction.names.get(
+                    class_id, str(class_id)
+                )
+                detection_confidence = float(
+                    box.conf[0].item()
+                )
+
+                label = (
+                    f"{defect_name} "
+                    f"{detection_confidence:.2f} | "
+                    f"{severity.upper()} "
+                    f"{severity_confidence:.2f}"
+                )
+
+                # Defect-specific colours (RGB)
+                defect_colours = {
+                    "pothole": (235, 48, 48),  # Red
+                    "longitudinal crack": (40, 120, 255),  # Blue
+                    "transverse crack": (255, 149, 0),  # Orange
+                    "alligator crack": (179, 77, 255),  # Purple
+                    "other corruption": (0, 168, 120),  # Teal
+                }
+
+                box_colour = defect_colours.get(
+                    str(defect_name).strip().lower(),
+                    (255, 255, 0)
+                )
+
+                # Draw a thicker bounding box
+                line_width = max(4, image.width // 250)
+                draw.rectangle(
+                    (x1, y1, x2, y2),
+                    outline=box_colour,
+                    width=line_width
+                )
+
+                # Add a solid background behind the label
+                text_y = max(0, y1 - 24)
+                label_width = min(
+                    image.width - x1,
+                    max(150, len(label) * 7)
+                )
+                label_height = 22
+
+                draw.rectangle(
+                    (
+                        x1,
+                        text_y,
+                        x1 + label_width,
+                        min(image.height, text_y + label_height)
+                    ),
+                    fill=box_colour
+                )
+
+                draw.text(
+                    (x1 + 4, text_y + 3),
+                    label,
+                    fill=(255, 255, 255)
+                )
+
+                text_y = max(0, y1 - 20)
+                draw.text(
+                    (x1, text_y),
+                    label,
+                    fill=(235, 70, 70)
+                )
+
+                detections.append({
+                    "defect": defect_name,
+                    "detection_confidence": round(
+                        detection_confidence, 4
+                    ),
+                    "severity": severity,
+                    "severity_confidence": round(
+                        severity_confidence, 4
+                    ),
+                    "high_probability": round(
+                        high_probability, 4
+                    ),
+                    "low_probability": round(
+                        low_probability, 4
+                    ),
+                    "bbox_xyxy": [x1, y1, x2, y2]
+                })
+
+        output = io.BytesIO()
+        image.save(output, format="JPEG", quality=90)
+
+        return {
+            "filename": file.filename,
+            "count": len(detections),
+            "detections": detections,
+            "image_base64": base64.b64encode(
+                output.getvalue()
+            ).decode("ascii"),
+            "device": str(DEVICE),
+            "threshold_used": HIGH_SEVERITY_THRESHOLD,
+            "note": (
+                "Severity is an experimental binary CNN prediction. "
+                "The 0.30 threshold is not yet calibrated on validation "
+                "data. Predictions are not a safety certification."
+            )
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Prediction failed: {exc}"
+        ) from exc
